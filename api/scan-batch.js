@@ -1,3 +1,5 @@
+import { askClaude, sendError, soldSearchUrl, SCAN_SCHEMA } from '../lib/claude.js';
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -24,93 +26,59 @@ export default async function handler(req, res) {
 
   const categoryPrompt = CATEGORY_PROMPTS[category] || CATEGORY_PROMPTS.books;
 
+  const EBAY_CAT_IDS = {
+    books: '267', bluray: '617', cds: '176984', vhs: '309',
+    cassettes: '176983', videogames: '1249', toys: '220', sportscards: '212', vinyl: '176985', comics: '259104'
+  };
+  const catId = EBAY_CAT_IDS[category] || '267';
+
   try {
-    // Build content array with all images + one instruction
-    const imageContent = images.map((b64, i) => ({
+    const content = images.map(b64 => ({
       type: 'image',
       source: { type: 'base64', media_type: 'image/jpeg', data: b64 }
     }));
-
-    imageContent.push({
+    content.push({
       type: 'text',
       text: `Analyze each of the ${images.length} images above separately. Each image shows a single item or small group of items.
 
-For each image return a separate JSON result object.
+Return a results list with exactly ${images.length} entries, one per image, in the same order as the images.
 
-Return ONLY a raw JSON array with ${images.length} elements — one per image in order:
-[
-  {
-    "total_items_spotted": NUMBER,
-    "items": [
-      {
-        "title": "exact title",
-        "artist_author": "artist or author",
-        "value_tier": "high|medium|low",
-        "reason": "1-2 sentences why valuable",
-        "what_to_check": ["specific check for THIS item"],
-        "ebay_search_query": "title and artist only, max 4 words, no descriptors",
-        "location_description": "brief description of the item appearance"
-      }
-    ]
-  }
-]
+Field guidance:
+- reason: 1-2 sentences on why valuable
+- what_to_check: checks for THIS item only
+- ebay_search_query: title and artist only, max 4 words, no descriptors
+- location_description: brief description of the item's appearance
+- is_key_issue: true only for comic key issues, otherwise false
 
 Tier rules:
 - high = High Potential Value: strong collector demand, known valuable title, sealed, rare
 - medium = Medium Potential Value: some collector interest, common valuable title
 - low = Low Potential Value: marginal interest, worth a quick check
 
-If an image shows nothing valuable: {"total_items_spotted":0,"items":[]}
-No markdown, no backticks, just the raw JSON array.`
+If an image shows nothing valuable, its entry has total_items_spotted 0 and an empty items list.`
     });
 
-    const claudeRes = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        'x-api-key': process.env.ANTHROPIC_API_KEY,
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 2500,
-        system: categoryPrompt,
-        messages: [{ role: 'user', content: imageContent }]
-      })
+    const parsed = await askClaude({
+      system: categoryPrompt,
+      content,
+      schema: {
+        type: 'object',
+        properties: { results: { type: 'array', items: SCAN_SCHEMA } },
+        required: ['results'],
+        additionalProperties: false
+      }
     });
 
-    if (!claudeRes.ok) {
-      const err = await claudeRes.text();
-      if (err.includes('overloaded')) return res.status(503).json({ error: 'overloaded' });
-      return res.status(500).json({ error: 'Claude API error: ' + err.slice(0, 300) });
-    }
-
-    const claudeData = await claudeRes.json();
-    const raw = claudeData.content.map(b => b.text || '').join('');
-    const firstBracket = raw.indexOf('[');
-    const lastBracket = raw.lastIndexOf(']');
-    if (firstBracket === -1) return res.status(500).json({ error: 'No JSON array returned' });
-
-    const parsed = JSON.parse(raw.slice(firstBracket, lastBracket + 1));
-
-    // Add eBay search URLs
-    const EBAY_CAT_IDS = {
-      books: '267', bluray: '617', cds: '176984', vhs: '309',
-      cassettes: '176983', videogames: '1249', toys: '220', sportscards: '212', vinyl: '176985', comics: '259104'
-    };
-    const catId = EBAY_CAT_IDS[category] || '267';
-
-    const results = parsed.map(scan => ({
+    const results = parsed.results.map(scan => ({
       ...scan,
-      items: (scan.items || []).map(item => ({
+      items: scan.items.map(item => ({
         ...item,
-        ebay_search_url: `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(item.ebay_search_query || item.title)}&_sacat=${catId}&LH_Complete=1&LH_Sold=1`
+        ebay_search_url: soldSearchUrl(item.ebay_search_query || item.title, catId)
       }))
     }));
 
     return res.status(200).json(results);
-
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return sendError(res, err);
   }
 }

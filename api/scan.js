@@ -1,3 +1,5 @@
+import { askClaude, sendError, soldSearchUrl, SCAN_SCHEMA } from '../lib/claude.js';
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -73,242 +75,40 @@ Key value factors: exact set name and year, rookie cards (RC), card condition, p
 
   const categoryPrompt = CATEGORY_PROMPTS[category] || CATEGORY_PROMPTS.books;
   const ebayCatId = EBAY_CAT_IDS[category] || '267';
-  const cache = global._pickeriqCache = global._pickeriqCache || {};
-
-  // Get eBay OAuth token
-  async function getEbayToken() {
-    const cached = cache['_ebay_token'];
-    if (cached && Date.now() < cached.expires) return cached.token;
-    const credentials = Buffer.from(`${process.env.EBAY_APP_ID}:${process.env.EBAY_CLIENT_SECRET}`).toString('base64');
-    const tokenRes = await fetch('https://api.ebay.com/identity/v1/oauth2/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': `Basic ${credentials}` },
-      body: 'grant_type=client_credentials&scope=https%3A%2F%2Fapi.ebay.com%2Foauth%2Fapi_scope'
-    });
-    if (!tokenRes.ok) throw new Error('eBay token error: ' + (await tokenRes.text()).slice(0, 200));
-    const tokenData = await tokenRes.json();
-    cache['_ebay_token'] = { token: tokenData.access_token, expires: Date.now() + (tokenData.expires_in - 60) * 1000 };
-    return tokenData.access_token;
-  }
-
-  // Finding API sold lookup
-  async function findingSoldLookup(query, catId) {
-    const url = `https://svcs.ebay.com/services/search/FindingService/v1` +
-      `?OPERATION-NAME=findCompletedItems` +
-      `&SERVICE-VERSION=1.0.0` +
-      `&SECURITY-APPNAME=${process.env.EBAY_APP_ID}` +
-      `&RESPONSE-DATA-FORMAT=JSON` +
-      `&keywords=${encodeURIComponent(query)}` +
-      `&categoryId=${catId}` +
-      `&itemFilter(0).name=SoldItemsOnly&itemFilter(0).value=true` +
-      `&sortOrder=EndTimeSoonest` +
-      `&paginationInput.entriesPerPage=10`;
-    const res = await fetch(url);
-    const data = await res.json();
-    const items = data?.findCompletedItemsResponse?.[0]?.searchResult?.[0]?.item || [];
-    if (items.length === 0) return null;
-    const prices = items
-      .map(i => parseFloat(i.sellingStatus?.[0]?.currentPrice?.[0]?.['__value__']))
-      .filter(p => !isNaN(p) && p > 0).sort((a,b) => a-b);
-    if (prices.length === 0) return null;
-    return {
-      min: Math.round(prices[0]),
-      max: Math.round(prices[prices.length-1]),
-      avg: Math.round(prices.reduce((a,b) => a+b, 0) / prices.length),
-      count: prices.length,
-      source: 'ebay_sold'
-    };
-  }
-
-  // Browse API active listings fallback
-  async function browseActiveLookup(query, token) {
-    if (!token) return null;
-    try {
-      const res = await fetch(
-        `https://api.ebay.com/buy/browse/v1/item_summary/search?q=${encodeURIComponent(query)}&limit=15`,
-        { headers: { 'Authorization': `Bearer ${token}`, 'X-EBAY-C-MARKETPLACE-ID': 'EBAY_US' } }
-      );
-      const data = await res.json();
-      const items = data?.itemSummaries || [];
-      if (items.length === 0) return null;
-      const prices = items
-        .map(i => parseFloat(i.price?.value))
-        .filter(p => !isNaN(p) && p > 0);
-      if (prices.length === 0) return null;
-      // Average of however many results returned (up to 15)
-      const rawAvg = prices.reduce((a, b) => a + b, 0) / prices.length;
-      return {
-        min: Math.round(Math.min(...prices)),
-        max: Math.round(Math.max(...prices)),
-        avg: Math.round(rawAvg),
-        count: prices.length,
-        source: 'ebay_active'
-      };
-    } catch(e) { return null; }
-  }
-
-  // Strip bad descriptors from eBay search query
-  function cleanQuery(query) {
-    const stopWords = [
-      'tape', 'original', 'edition', 'pressing', 'sealed', 'first', 'vintage',
-      'rare', 'collectible', 'reissue', 'release', 'album', 'record', 'vinyl',
-      'cd', 'cassette', 'vhs', 'blu-ray', 'bluray', 'dvd', 'book', 'hardcover',
-      'paperback', 'signed', 'autographed', 'mint', 'near', 'excellent', 'good',
-      'condition', 'copy', 'print', 'printing', 'import', 'japanese', 'promo',
-      'promotional', 'limited', 'deluxe', 'special', 'anniversary', 'remastered',
-      'expanded', 'complete', 'box', 'set', 'collection', 'volume', 'vol'
-    ];
-    const words = query.split(/\s+/);
-    const filtered = words.filter(w => !stopWords.includes(w.toLowerCase().replace(/[^a-z0-9]/g, '')));
-    // Keep max 5 words
-    return filtered.slice(0, 5).join(' ').trim();
-  }
-
-  // eBay lookup — try all sources, apply 40% reduction to whatever comes back
-  async function getEbayPrices(item, catId, token) {
-    const cacheKey = `${catId}:${item.title}`;
-    const cached = cache[cacheKey];
-    if (cached && (Date.now() - cached.ts) < 3600000) return cached.prices;
-
-    const title = item.title || '';
-    const author = item.artist_author || '';
-    const rawQuery = item.ebay_search_query || `${title} ${author}`.trim();
-    const fullQuery = cleanQuery(rawQuery);
-    const titleAuthorQuery = cleanQuery(`${title} ${author}`.trim());
-    const titleOnlyQuery = cleanQuery(title.trim());
-
-    // Attempt 1: full specific query → sold
-    let prices = await findingSoldLookup(fullQuery, catId);
-
-    // Attempt 2: title + author → sold
-    if (!prices && titleAuthorQuery !== fullQuery) {
-      prices = await findingSoldLookup(titleAuthorQuery, catId);
-    }
-
-    // Attempt 3: title only → sold
-    if (!prices && titleOnlyQuery !== titleAuthorQuery) {
-      prices = await findingSoldLookup(titleOnlyQuery, catId);
-    }
-
-    // Attempt 4: Browse API active listings fallback
-    if (!prices) {
-      prices = await browseActiveLookup(titleOnlyQuery || fullQuery, token);
-    }
-
-    // No reduction applied — use raw average from eBay's default relevance ranking
-
-    cache[cacheKey] = { prices, ts: Date.now() };
-    return prices;
-  }
-
-  // Tier from adjusted average
-  // high   = High Potential Value   ($50+)
-  // medium = Medium Potential Value ($10–$49)
-  // low    = Low Potential Value    (under $10)
-  function getTierFromAvg(avg) {
-    if (avg === null || avg === undefined) return null;
-    if (avg >= 50) return 'high';
-    if (avg >= 10) return 'medium';
-    return 'low';
-  }
 
   try {
-    // Step 1: Claude reads image
-    const claudeRes = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        'x-api-key': process.env.ANTHROPIC_API_KEY,
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 4000,
-        system: `${categoryPrompt}
+    const parsed = await askClaude({
+      schema: SCAN_SCHEMA,
+      system: `${categoryPrompt}
 
-For every item potentially worth over $20 provide details and a plain English location description.
+List every item with any potential resale value, with a plain English location description.
 
-Return ONLY raw JSON — no markdown, no backticks:
-{
-  "total_items_spotted": NUMBER,
-  "items": [
-    {
-      "title": "exact title or name",
-      "artist_author": "artist, author, or manufacturer",
-      "value_tier": "high|medium|low",
-      "reason": "1-2 sentences why this specific item could be valuable",
-      "what_to_check": ["specific check that applies to THIS item only"],
-      "ebay_search_query": "SHORT eBay search — title and artist/author ONLY, max 4 words, NO descriptors like tape, original, edition, pressing, sealed, first, vintage, rare, collectible, reissue, release",
-      "location_description": "plain English location e.g. Third from the left, red spine, between the two tall hardcovers",
-      "is_key_issue": false
-    }
-  ]
-}
+Field guidance:
+- reason: 1-2 sentences on why this specific item could be valuable
+- what_to_check: checks that apply to THIS exact item only
+- ebay_search_query: SHORT eBay search, title and artist/author ONLY, max 4 words, no descriptors like tape, original, edition, pressing, sealed, first, vintage, rare, collectible, reissue, release
+- location_description: e.g. "Third from the left, red spine, between the two tall hardcovers"
+- is_key_issue: true only for comic key issues, otherwise false
 
-Tier assignment rules:
+Tier rules:
 - high = High Potential Value: strong collector demand, known valuable title, first edition, sealed, rare pressing, significant artist
 - medium = Medium Potential Value: some collector interest, common valuable title, good condition indicators
 - low = Low Potential Value: marginal interest, common item, worth checking but unlikely to be significant
 
-Only include items with any potential resale value.
-what_to_check must only contain checks specific to THIS exact item.
-If nothing identifiable: {"total_items_spotted":0,"items":[]}`,
-        messages: [{
-          role: 'user',
-          content: [
-            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageBase64 } },
-            { type: 'text', text: `Analyze this photo of ${category} and identify all potentially valuable items. Return only the JSON.` }
-          ]
-        }]
-      })
+If nothing is identifiable, return total_items_spotted 0 and an empty items list.`,
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageBase64 } },
+        { type: 'text', text: `Analyze this photo of ${category} and identify all potentially valuable items.` }
+      ]
     });
 
-    if (!claudeRes.ok) {
-      const err = await claudeRes.text();
-      if (err.includes('overloaded')) return res.status(503).json({ error: 'overloaded' });
-      return res.status(500).json({ error: 'Claude API error: ' + err.slice(0, 300) });
-    }
-
-    const claudeData = await claudeRes.json();
-    const raw = claudeData.content.map(b => b.text || '').join('');
-    const first = raw.indexOf('{'), last = raw.lastIndexOf('}');
-    if (first === -1) return res.status(500).json({ error: 'No JSON returned.' });
-    let parsed;
-    try {
-      parsed = JSON.parse(raw.slice(first, last + 1));
-    } catch(parseErr) {
-      // Try to salvage partial JSON by truncating at last complete item
-      const partial = raw.slice(first);
-      const lastComma = partial.lastIndexOf('},');
-      if (lastComma > 0) {
-        try {
-          parsed = JSON.parse(partial.slice(0, lastComma + 1) + ']}');
-        } catch(e2) {
-          return res.status(500).json({ error: 'JSON parse error — try again or use a simpler photo' });
-        }
-      } else {
-        return res.status(500).json({ error: 'JSON parse error — try again or use a simpler photo' });
-      }
-    }
-    const items = parsed.items || [];
-
-    // Sort by tier: high first, then medium, then low
     const tierOrder = { high: 0, medium: 1, low: 2 };
-    const itemsWithUrls = items.map(item => ({
-      ...item,
-      ebay_search_url: `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(item.ebay_search_query || item.title)}&_sacat=${ebayCatId}&LH_Complete=1&LH_Sold=1`
-    }));
+    const items = parsed.items
+      .map(item => ({ ...item, ebay_search_url: soldSearchUrl(item.ebay_search_query || item.title, ebayCatId) }))
+      .sort((a, b) => (tierOrder[a.value_tier] ?? 2) - (tierOrder[b.value_tier] ?? 2));
 
-    itemsWithUrls.sort((a, b) => {
-      return (tierOrder[a.value_tier] ?? 2) - (tierOrder[b.value_tier] ?? 2);
-    });
-
-    return res.status(200).json({
-      total_items_spotted: parsed.total_items_spotted,
-      items: itemsWithUrls
-    });
-
+    return res.status(200).json({ total_items_spotted: parsed.total_items_spotted, items });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return sendError(res, err);
   }
 }
