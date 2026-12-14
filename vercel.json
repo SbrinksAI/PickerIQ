@@ -4,6 +4,10 @@
     "api/scan.js": {
       "maxDuration": 60,
       "memory": 1024
+    },
+    "api/scan-batch.js": {
+      "maxDuration": 60,
+      "memory": 1024
     }
   },
   "routes": [
